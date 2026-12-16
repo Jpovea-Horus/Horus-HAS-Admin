@@ -14,15 +14,27 @@ LOCAL_PROFILES_FILE = "ha_profiles.json"
 
 BUILTIN_PROFILES: tuple[HaUpdateProfile, ...] = (
     HaUpdateProfile(
+        id="ha-2026.12.2-security",
+        ha="2026.12.2",
+        zwave_js_ui="11.28.0",
+        validated="2026-12",
+        notes=(
+            "Baseline de seguridad Nexxo 800 (2026-12): mitiga riesgo orjson/CVE en Core. "
+            "Par HA + Z-Wave JS UI validado en campo. Preferir este perfil si HA < 2026.12.2."
+        ),
+        recommended=True,
+    ),
+    HaUpdateProfile(
         id="ha-2026.9.3",
         ha="2026.9.3",
         zwave_js_ui="11.24.1",
         validated="2026-09",
         notes=(
             "HA usada en campo en los Nexxo 800. Z-Wave JS UI: release vigente al publicarse "
-            "HA 2026.9.3 (schema 50 = máximo que acepta HA). Requiere Node >= 24.20."
+            "HA 2026.9.3 (schema 50 = máximo que acepta HA). Requiere Node >= 24.20. "
+            "Si no hay motivo de seguridad urgente, valorar antes el perfil 2026.12.2."
         ),
-        recommended=True,
+        recommended=False,
     ),
 )
 

@@ -238,17 +238,36 @@ class SSHClient:
         self,
         user: str,
         host: str,
-        password: str,
+        password: str = "",
         port: int = DEFAULT_PORT,
         use_cloudflare: bool = False,
+        key_path: Optional[str] = None,
+        key_passphrase: Optional[str] = None,
     ) -> SessionInfo:
-        """Conecta por SSH local (puerto 22) o remoto vía Cloudflare Access."""
+        """Conecta por SSH (password y/o llave). No desactiva auth por password en el remoto."""
         self.disconnect()
         self._user = user.strip()
         self._use_cloudflare = use_cloudflare
         self._host = (
             resolve_cloudflare_hostname(host) if use_cloudflare else host.strip()
         )
+
+        pkey = None
+        key_path = (key_path or "").strip() or None
+        if key_path:
+            if not os.path.isfile(key_path):
+                raise SSHConnectionError(f"No existe la llave privada: {key_path}")
+            from ssh_access_manager import load_private_key
+
+            try:
+                pkey = load_private_key(key_path, passphrase=key_passphrase)
+            except paramiko.PasswordRequiredException as exc:
+                raise SSHConnectionError(
+                    "La llave privada tiene passphrase. Indíquela al conectar."
+                ) from exc
+
+        if not password and pkey is None:
+            raise SSHConnectionError("Indique contraseña SSH o ruta de llave privada.")
 
         client = paramiko.SSHClient()
         if os.path.isfile(KNOWN_HOSTS_PATH):
@@ -270,19 +289,27 @@ class SSHClient:
                     f"No se pudo iniciar cloudflared access ssh: {exc}"
                 ) from exc
 
+        connect_kwargs = dict(
+            hostname=self._host,
+            port=port,
+            username=self._user,
+            timeout=connect_timeout,
+            banner_timeout=connect_timeout,
+            auth_timeout=connect_timeout,
+            allow_agent=False,
+            look_for_keys=False,
+            sock=sock,
+        )
+        if pkey is not None:
+            connect_kwargs["pkey"] = pkey
+            # Evitar que Paramiko intente password vacío si solo hay llave.
+            if password:
+                connect_kwargs["password"] = password
+        else:
+            connect_kwargs["password"] = password
+
         try:
-            client.connect(
-                hostname=self._host,
-                port=port,
-                username=self._user,
-                password=password,
-                timeout=connect_timeout,
-                banner_timeout=connect_timeout,
-                auth_timeout=connect_timeout,
-                allow_agent=False,
-                look_for_keys=False,
-                sock=sock,
-            )
+            client.connect(**connect_kwargs)
         except (socket.timeout, TimeoutError) as exc:
             self._cleanup_cf_sock()
             raise SSHConnectionError(f"Timeout al conectar a {self._user}@{self._host}") from exc
@@ -294,7 +321,10 @@ class SSHClient:
             ) from exc
         except paramiko.AuthenticationException as exc:
             self._cleanup_cf_sock()
-            raise SSHConnectionError("Autenticación fallida: usuario o contraseña incorrectos.") from exc
+            mode = "llave" if pkey is not None else "contraseña"
+            raise SSHConnectionError(
+                f"Autenticación fallida ({mode}): revise usuario/credenciales."
+            ) from exc
         except paramiko.SSHException as exc:
             self._cleanup_cf_sock()
             raise SSHConnectionError(f"Error SSH: {exc}") from exc

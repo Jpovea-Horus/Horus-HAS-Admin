@@ -19,6 +19,7 @@ CUSTOM_COMPONENTS_DIR = REMOTE_CUSTOM_COMPONENTS
 SKIP_UPLOAD_DIRS = {
     "__pycache__",
     ".git",
+    ".cursor",
     ".idea",
     ".vscode",
     "__MACOSX",
@@ -102,6 +103,7 @@ class HaIntegrationManager:
     def install(self, local_path: str, replace: bool = True) -> str:
         local = resolve_component_dir(Path(local_path).expanduser(), self.domain)
         domain = self._read_local_manifest_domain(local)
+        local_version = self._read_local_manifest_version(local)
         if domain and domain != self.domain:
             raise ValidationError(
                 f"manifest.json domain='{domain}' (esperado '{self.domain}'). "
@@ -147,6 +149,15 @@ class HaIntegrationManager:
             )
 
         version = verify.manifest_version or "(sin versión)"
+        if (
+            local_version
+            and verify.manifest_version
+            and local_version != verify.manifest_version
+        ):
+            raise SSHCommandError(
+                f"Versión remota v{verify.manifest_version} ≠ local v{local_version}. "
+                "El manifest.json no quedó como en la carpeta de origen."
+            )
         domain_txt = verify.manifest_domain or domain or self.domain
         return (
             f"Instalado {count} archivo(s): {local} → {self.component_dir} "
@@ -171,16 +182,25 @@ class HaIntegrationManager:
         }
 
     @staticmethod
-    def _read_local_manifest_domain(local: Path) -> str:
+    def _read_local_manifest(local: Path) -> dict:
         manifest = local / "manifest.json" if local.is_dir() else local
         if not manifest.is_file():
-            return ""
+            return {}
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return ""
-        domain = data.get("domain", "")
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def _read_local_manifest_domain(cls, local: Path) -> str:
+        domain = cls._read_local_manifest(local).get("domain", "")
         return str(domain).strip() if domain else ""
+
+    @classmethod
+    def _read_local_manifest_version(cls, local: Path) -> str:
+        version = cls._read_local_manifest(local).get("version", "")
+        return str(version).strip() if version else ""
 
 
 def resolve_component_dir(local: Path, domain: str) -> Path:

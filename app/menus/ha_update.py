@@ -101,7 +101,11 @@ def _verify_after(api: HasControllerAPI, plan: HaUpdatePlan) -> None:
         f"Disco: {new.used_pct}% usado ({new.free_mb} MB libres)"
     )
     if new.db_mb > MAX_DB_MB:
-        warning(f"DB {new.db_mb} MB > {MAX_DB_MB} MB: recorte purge_keep_days en Recorder.")
+        warning(f"DB {new.db_mb} MB > {MAX_DB_MB} MB: conviene reducir los días de historial.")
+        if confirm("¿Ajustar ahora los días de retención del historial?", default=True):
+            from menus.ha import menu_ha_recorder
+
+            menu_ha_recorder(api)
     if issues:
         error("La integración Z-Wave JS reporta problemas en el log de HA:")
         for line in issues:

@@ -7,6 +7,8 @@ import hmac
 
 from controller import HasControllerAPI
 from exceptions import HasApiError, ValidationError
+from ha_config_manager import RECORDER_MAX_KEEP_DAYS, RECORDER_MIN_KEEP_DAYS
+from ha_update_manager import MAX_DB_MB
 from ui import (
     ask,
     ask_confirmed_path,
@@ -15,7 +17,9 @@ from ui import (
     error,
     info,
     menu_options,
+    panel_camera_videos,
     panel_ha_configuration,
+    panel_ha_recorder,
     panel_ha_theme,
     panel_ha_users,
     panel_hacs,
@@ -939,9 +943,9 @@ def menu_zwave_panel(api: HasControllerAPI) -> None:
 
         panel_zwave_panel(status)
         if status.installed:
-            success("Panel Z-Wave JS UI presente (JS + panel_custom).")
-        elif status.js_exists or status.yaml_ok:
-            warning("Instalación incompleta: falta JS o panel_custom.")
+            success("Panel Z-Wave JS UI presente (JS, panel_custom y zwave_ui_proxy).")
+        elif status.js_exists or status.yaml_ok or status.proxy_installed or status.proxy_yaml_ok:
+            warning("Instalación incompleta: falta JS, panel_custom o zwave_ui_proxy.")
         else:
             warning("El panel Z-Wave JS UI no está instalado en este controlador.")
 
@@ -972,15 +976,24 @@ def menu_zwave_panel(api: HasControllerAPI) -> None:
                 default_local = local
                 if status.installed:
                     warning("Ya existe; se reemplazará el JS y se verificará el YAML.")
-                if not confirm(f"¿Subir '{local}' y registrar panel_custom?", default=True):
+                if not confirm(
+                    f"¿Subir '{local}', registrar panel_custom y zwave_ui_proxy:?",
+                    default=True,
+                ):
                     continue
-                with working("Subiendo JS y parcheando configuration.yaml…"):
+                with working("Subiendo JS, proxy y parcheando configuration.yaml…"):
                     success(api.install_zwave_panel(local, restart=False))
                 if confirm("¿Reiniciar Home Assistant ahora?", default=True):
                     with working("Reiniciando Home Assistant (hasta 1 min)…"):
                         success(api.restart_ha())
             elif op == "3":
-                if not status.js_exists and not status.yaml_ok and not status.has_iframe_zwave:
+                if (
+                    not status.js_exists
+                    and not status.yaml_ok
+                    and not status.has_iframe_zwave
+                    and not status.proxy_yaml_ok
+                    and not status.proxy_installed
+                ):
                     info("No hay nada que eliminar.")
                     continue
                 if confirm("¿Eliminar el panel Z-Wave (JS + YAML)?", default=False):
@@ -1061,6 +1074,8 @@ def menu_ha_configuration(api: HasControllerAPI) -> None:
                 ("", ""),
                 ("11", "Eliminar YAML (submenú)"),
                 ("12", "Colores del historial (tema Horus) - Estandariza colores de puertas, movimiento, luces e interruptores"),
+                ("13", "Historial y base de datos (Recorder) - Días que HA guarda el historial y tamaño de la DB"),
+                ("14", "Videos de cámaras (/media) - Tiempo que se guardan los videos y tamaño de la carpeta"),
                 ("0", "Volver"),
             ],
         )
@@ -1169,12 +1184,283 @@ def menu_ha_configuration(api: HasControllerAPI) -> None:
                 _menu_delete_ha_yaml(api)
             elif op == "12":
                 menu_ha_theme(api)
+            elif op == "13":
+                menu_ha_recorder(api)
+            elif op == "14":
+                menu_camera_videos(api)
             else:
                 warning("Opción no válida.")
         except ValidationError as exc:
             error(str(exc))
         except HasApiError as exc:
             error(str(exc))
+
+
+def menu_ha_recorder(api: HasControllerAPI) -> None:
+    while True:
+        section("Historial y base de datos (Recorder)")
+        try:
+            with working("Leyendo configuración del Recorder…"):
+                status = api.get_ha_recorder_status()
+        except HasApiError as exc:
+            error(str(exc))
+            break
+
+        panel_ha_recorder(status)
+        if status.db_mb > MAX_DB_MB:
+            warning(
+                f"La base de datos supera {MAX_DB_MB} MB. Reduzca los días de retención "
+                "(recomendado 7 o menos en controladores con eMMC/SD)."
+            )
+        info(
+            "HA borra el historial más antiguo cada noche (04:12). El archivo .db no se "
+            "achica al instante: HA lo compacta el segundo domingo de cada mes."
+        )
+
+        menu_options(
+            "Acciones",
+            [
+                ("1", "Actualizar verificación"),
+                ("2", "Cambiar días de retención (purge_keep_days)"),
+                ("3", "Reiniciar Home Assistant"),
+                ("0", "Volver"),
+            ],
+        )
+        op = ask("Opción")
+        if op == "0":
+            break
+        try:
+            if op == "1":
+                continue
+            if op == "2":
+                if status.error:
+                    error(status.error)
+                    continue
+                raw = ask(
+                    f"Días de historial a guardar ({RECORDER_MIN_KEEP_DAYS}–{RECORDER_MAX_KEEP_DAYS})",
+                    default=str(status.purge_keep_days),
+                ).strip()
+                if not raw.isdigit():
+                    warning("Indique un número de días.")
+                    continue
+                days = int(raw)
+                if days > status.purge_keep_days:
+                    warning("Más días = base de datos más grande y más escrituras en disco.")
+                if not confirm(
+                    f"¿Guardar {days} días de historial? (backup .bak.horus.recorder)",
+                    default=True,
+                ):
+                    continue
+                with working("Escribiendo configuration.yaml…"):
+                    success(api.set_ha_recorder_keep_days(days, restart=False))
+                if confirm("¿Validar configuración (check_config, 1–3 min)?", default=False):
+                    with working("Validando configuración (check_config, 1–3 min)…"):
+                        result = api.check_ha_config()
+                    if result.startswith("Errores detectados"):
+                        error(result)
+                        warning("No reinicie HA hasta corregir los errores.")
+                        ask("Pulse Enter para continuar")
+                        continue
+                    success(result)
+                if confirm("¿Reiniciar Home Assistant ahora para aplicar?", default=True):
+                    with working("Reiniciando Home Assistant (hasta 1 min)…"):
+                        success(api.restart_ha())
+            elif op == "3":
+                if confirm("¿Reiniciar Home Assistant?", default=False):
+                    with working("Reiniciando Home Assistant (hasta 1 min)…"):
+                        success(api.restart_ha())
+            else:
+                warning("Opción no válida.")
+        except ValidationError as exc:
+            error(str(exc))
+        except HasApiError as exc:
+            error(str(exc))
+
+
+def _parse_retention_minutes(raw: str) -> int | None:
+    """'3' o '1.5' = días, '12h' = horas. None si no es válido."""
+    text = raw.strip().lower().replace(",", ".")
+    factor = 1440
+    if text.endswith("h"):
+        text, factor = text[:-1].strip(), 60
+    elif text.endswith("d"):
+        text = text[:-1].strip()
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    minutes = round(value * factor)
+    return minutes if minutes > 0 else None
+
+
+def menu_camera_videos(api: HasControllerAPI) -> None:
+    while True:
+        section("Cámaras — retención de videos (/media)")
+        try:
+            with working("Midiendo carpeta de videos…"):
+                status = api.get_camera_video_status()
+        except HasApiError as exc:
+            error(str(exc))
+            break
+
+        panel_camera_videos(status)
+        if status.command_present and not status.automation_present:
+            warning(
+                "Existe el shell_command pero ninguna automatización lo llama: "
+                "los videos no se borran. Use la opción 4."
+            )
+        if not status.media_host_dir and status.media_exists:
+            warning(
+                f"{status.media_dir} no está montado en el host: los videos viven dentro del "
+                "contenedor y se pierden al actualizar Home Assistant."
+            )
+
+        menu_options(
+            "Acciones",
+            [
+                ("1", "Actualizar verificación"),
+                ("2", "Cambiar tiempo de retención de videos"),
+                ("3", "Purgar ahora los videos vencidos"),
+                ("4", "Descargar videos"),
+                ("5", "Crear automatización de purga (cada hora)"),
+                ("6", "Reiniciar Home Assistant"),
+                ("0", "Volver"),
+            ],
+        )
+        op = ask("Opción")
+        if op == "0":
+            break
+        try:
+            if op == "1":
+                continue
+            if op == "2":
+                # ... (rest of option 2 logic)
+                if status.error:
+                    error(status.error)
+                    continue
+                current = (
+                    f"{status.keep_days:g}" if status.command_present else "3"
+                )
+                raw = ask(
+                    "Retención en días (ej. 3, 0.5) o en horas (ej. 12h)",
+                    default=current,
+                ).strip()
+                minutes = _parse_retention_minutes(raw)
+                if minutes is None:
+                    warning("Valor no válido. Ejemplos: 3, 1.5, 12h.")
+                    continue
+                if not confirm(
+                    f"¿Guardar videos {minutes} min ({minutes / 1440:g} días)? "
+                    "(backup .bak.horus.camera)",
+                    default=True,
+                ):
+                    continue
+                with working("Escribiendo configuration.yaml…"):
+                    success(api.set_camera_video_keep(minutes, restart=False))
+                if not status.automation_present and confirm(
+                    "No hay automatización que ejecute la purga. ¿Crearla ahora?", default=True
+                ):
+                    with working("Escribiendo automations.yaml…"):
+                        success(api.ensure_camera_purge_automation())
+                if confirm("¿Reiniciar Home Assistant ahora para aplicar?", default=True):
+                    with working("Reiniciando Home Assistant (hasta 1 min)…"):
+                        success(api.restart_ha())
+            elif op == "3":
+                if not status.command_present or status.error:
+                    warning("Configure primero la retención (opción 2).")
+                    continue
+                if status.expired_count == 0:
+                    info("No hay videos vencidos que borrar.")
+                    continue
+                detail = (
+                    f"{status.expired_count} video(s), ~{status.expired_mb} MB"
+                    if status.expired_count > 0
+                    else "los videos vencidos"
+                )
+                if confirm(
+                    f"¿Borrar {detail} con más de {status.keep_days:g} días? No se puede deshacer.",
+                    default=False,
+                ):
+                    with working("Borrando videos vencidos…"):
+                        success(api.purge_camera_videos_now(status.keep_minutes))
+            elif op == "4":
+                menu_download_camera_videos(api)
+            elif op == "5":
+                if status.automation_present:
+                    info("La automatización de purga ya existe.")
+                    continue
+                with working("Escribiendo automations.yaml…"):
+                    success(api.ensure_camera_purge_automation())
+                if confirm("¿Reiniciar Home Assistant ahora para aplicar?", default=True):
+                    with working("Reiniciando Home Assistant (hasta 1 min)…"):
+                        success(api.restart_ha())
+            elif op == "6":
+                if confirm("¿Reiniciar Home Assistant?", default=False):
+                    with working("Reiniciando Home Assistant (hasta 1 min)…"):
+                        success(api.restart_ha())
+            else:
+                warning("Opción no válida.")
+        except ValidationError as exc:
+            error(str(exc))
+        except HasApiError as exc:
+            error(str(exc))
+
+
+def menu_download_camera_videos(api: HasControllerAPI) -> None:
+    """Submenú para listar y descargar videos del controlador."""
+    import os
+
+    while True:
+        section("Descargar videos de cámaras")
+        with working("Listando videos recientes…"):
+            videos = api.list_camera_videos(limit=20)
+
+        if not videos:
+            info("No se encontraron videos .mp4 en la carpeta /media.")
+            ask("Pulse Enter para volver")
+            break
+
+        options = []
+        for i, v in enumerate(videos, 1):
+            options.append((str(i), f"{v['date']} · {v['size_mb']} MB · {v['name']}"))
+        options.append(("0", "Volver"))
+
+        menu_options("Seleccione el video a descargar (20 más recientes)", options)
+        op = ask("Opción")
+        if op == "0":
+            break
+
+        try:
+            idx = int(op) - 1
+            if not 0 <= idx < len(videos):
+                warning("Opción no válida.")
+                continue
+        except ValueError:
+            warning("Opción no válida.")
+            continue
+
+        video = videos[idx]
+        local_dir = ask("Carpeta de descarga en este PC (vacío = carpeta actual)", default=".")
+        if not local_dir:
+            local_dir = "."
+
+        local_path = os.path.join(local_dir, video["name"])
+        if os.path.exists(local_path):
+            if not confirm(f"El archivo '{video['name']}' ya existe. ¿Sobreescribir?", default=False):
+                continue
+
+        try:
+            with working(f"Descargando {video['name']}…") as w, api.ssh.reporting_transfers(transfer_progress(w)):
+                sftp = api.ssh.open_sftp()
+                try:
+                    sftp.get(video["path"], local_path)
+                finally:
+                    sftp.close()
+            success(f"Video descargado correctamente en: [bold]{os.path.abspath(local_path)}[/bold]")
+            ask("Pulse Enter para continuar")
+        except Exception as exc:
+            error(f"Error al descargar video: {exc}")
+            ask("Pulse Enter para continuar")
 
 
 def menu_ha_theme(api: HasControllerAPI) -> None:
@@ -1393,6 +1679,7 @@ def menu_camera_gallery(api: HasControllerAPI) -> None:
                 ("2", "Instalar / actualizar descargando desde GitHub (en el controlador)"),
                 ("3", "Subir / instalar desde carpeta local o camera-gallery-card.js"),
                 ("4", "Eliminar Camera Gallery Card"),
+                ("5", "Retención y tamaño de los videos (/media)"),
                 ("0", "Volver"),
             ],
         )
@@ -1439,6 +1726,8 @@ def menu_camera_gallery(api: HasControllerAPI) -> None:
                 ):
                     with working("Eliminando Camera Gallery Card…"):
                         success(api.remove_camera_gallery(restart=True))
+            elif op == "5":
+                menu_camera_videos(api)
             else:
                 warning("Opción no válida.")
         except ValidationError as exc:
@@ -1587,6 +1876,7 @@ def menu_ha_admin(api: HasControllerAPI) -> None:
                 ("2", "Configuración HTTP, Proxy y Discovery"),
                 ("3", "Gestor de Integraciones (energy, red, auxiliares, zwave)"),
                 ("4", "Actualizar Home Assistant + Z-Wave JS UI (versiones validadas)"),
+                ("5", "Correcciones de seguridad (SSH, proxy, panel, parches)"),
                 ("", ""),
                 ("0", "Volver al menú principal"),
             ],
@@ -1605,5 +1895,9 @@ def menu_ha_admin(api: HasControllerAPI) -> None:
             from menus.ha_update import menu_ha_update
 
             menu_ha_update(api)
+        elif op == "5":
+            from menus.security import menu_security_hardening
+
+            menu_security_hardening(api)
         else:
             warning("Opción no válida.")

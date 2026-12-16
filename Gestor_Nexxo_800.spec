@@ -92,6 +92,7 @@ a = Analysis(
     hiddenimports=_paramiko_hidden + _rich_hidden + [
         "controller",
         "ssh_client",
+        "ssh_access_manager",
         "network_manager",
         "hostname_manager",
         "zerotier_check",
@@ -130,6 +131,7 @@ a = Analysis(
                 "menus.horus_backup",
                 "menus.ha_update",
                 "menus.remote",
+                "menus.security",
                 "menus.diagnostics",
             ],
     hookspath=[],

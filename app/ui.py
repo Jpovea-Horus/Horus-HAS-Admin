@@ -25,10 +25,12 @@ from rich.live import Live
 
 from models import (
     BackupManagerStatus,
+    CameraVideoStatus,
     CellularStatus,
     ClockStatus,
     DebianRepairStatus,
     HaConfigurationStatus,
+    HaRecorderStatus,
     HaThemeStatus,
     HacsStatus,
     HaIntegrationStatus,
@@ -764,6 +766,14 @@ def panel_cloudflare(status: CloudflareStatus) -> None:
     if status.ha_proxy_detail:
         body += f"[dim]{status.ha_proxy_detail}[/dim]\n"
 
+    body += "[info]Z-Wave UI por túnel zwave-*:[/info] "
+    if status.zwave_ingress_ok:
+        body += "[dim]legado presente (el panel ya no lo usa)[/dim]\n"
+    else:
+        body += "[dim]no se usa; el panel va por /zwave-ui-proxy/[/dim]\n"
+    if status.zwave_ingress_detail:
+        body += f"[dim]{status.zwave_ingress_detail}[/dim]\n"
+
     console.print(Panel(body, title="Cloudflare Tunnel (Remoto)", border_style=style, box=box.ROUNDED))
 
 
@@ -1350,13 +1360,26 @@ def panel_zwave_panel(status: ZwavePanelStatus) -> None:
         "OK\n" if status.yaml_ok else "FALTA\n",
         style="success" if status.yaml_ok else "bold yellow",
     )
+    body.append("zwave_ui_proxy: ", style="info")
+    body.append(
+        "OK\n" if status.proxy_yaml_ok else "FALTA\n",
+        style="success" if status.proxy_yaml_ok else "bold yellow",
+    )
+    body.append("custom_components/zwave_ui_proxy: ", style="info")
+    body.append(
+        "PRESENTE\n" if status.proxy_installed else "AUSENTE\n",
+        style="success" if status.proxy_installed else "bold yellow",
+    )
+    if status.proxy_path:
+        body.append(f"  {status.proxy_path}\n", style="dim")
     if status.has_iframe_zwave:
         body.append("panel_iframe zwave (legado): ", style="info")
         body.append("PRESENTE (se quita al instalar)\n", style="bold yellow")
     body.append(
-        "\nIframe: LAN/ZeroTier → host:8091 · "
-        "Cloudflare → https://zwave-{host}.rhorus.com\n"
-        "Tras actualizar el JS, reinstale el panel y reinicie HA.\n",
+        "\nIframe: /zwave-ui-proxy/ (mismo sitio, HTTPS). "
+        "HA reenvía a 127.0.0.1:8091.\n"
+        "No se usa https://zwave-{host}.rhorus.com.\n"
+        "Tras instalar, reinicie HA para cargar la integración.\n",
         style="dim",
     )
     if status.error:
@@ -1554,6 +1577,117 @@ def panel_ha_theme(status: HaThemeStatus) -> None:
     console.print(
         Panel(Group(body, table), border_style=border, box=box.ROUNDED, padding=(1, 2))
     )
+
+
+def panel_ha_recorder(status: HaRecorderStatus) -> None:
+    """Panel de retención del historial (recorder) y tamaño de la base de datos."""
+    from ha_update_manager import MAX_DB_MB
+
+    db_alert = status.db_mb > MAX_DB_MB
+    if status.error:
+        border = "red"
+    elif db_alert or not status.auto_purge:
+        border = "yellow"
+    else:
+        border = "green"
+
+    body = Text()
+    body.append("HOME ASSISTANT — HISTORIAL Y BASE DE DATOS (RECORDER)\n", style="bold underline")
+    body.append("------------------------------\n")
+    body.append(f"{status.yaml_path}\n", style="dim")
+
+    def _row(label: str, value: str, ok: bool = True) -> None:
+        body.append(f"{label}: ", style="info")
+        body.append(f"{value}\n", style="success" if ok else "bold yellow")
+
+    origin = "configurado" if status.keep_days_explicit else "valor por defecto de HA"
+    _row("Retención (purge_keep_days)", f"{status.purge_keep_days} días ({origin})")
+    _row(
+        "Purga automática (auto_purge)",
+        "SÍ (cada noche a las 04:12)" if status.auto_purge else "NO — el historial crece sin límite",
+        status.auto_purge,
+    )
+    if status.custom_db_url:
+        _row("Base de datos", "externa (db_url)")
+    elif status.db_mb < 0:
+        _row("Base de datos", "home-assistant_v2.db no encontrada", False)
+    else:
+        _row(
+            "Base de datos",
+            f"{status.db_mb} MB" + (f" (> {MAX_DB_MB} MB)" if db_alert else ""),
+            not db_alert,
+        )
+    if status.free_mb >= 0:
+        _row("Espacio libre en disco", f"{status.free_mb} MB")
+
+    if status.error:
+        body.append(f"\n{status.error}\n", style="bold red")
+
+    console.print(Panel(body, border_style=border, box=box.ROUNDED, padding=(1, 2)))
+
+
+def panel_camera_videos(status: CameraVideoStatus) -> None:
+    """Panel de retención de videos de cámaras y tamaño de /media."""
+    from ha_config_manager import format_retention
+
+    healthy = status.command_present and status.automation_present
+    if status.error or status.stats_error:
+        border = "red"
+    elif not healthy:
+        border = "yellow"
+    else:
+        border = "green"
+
+    body = Text()
+    body.append("CÁMARAS — RETENCIÓN DE VIDEOS (/media)\n", style="bold underline")
+    body.append("------------------------------\n")
+    body.append(f"{status.yaml_path}\n", style="dim")
+
+    def _row(label: str, value: str, ok: bool = True) -> None:
+        body.append(f"{label}: ", style="info")
+        body.append(f"{value}\n", style="success" if ok else "bold yellow")
+
+    if status.command_present and not status.error:
+        _row(
+            "Retención (shell_command)",
+            f"{format_retention(status.keep_minutes)} ({status.keep_minutes} min)",
+        )
+    else:
+        _row("Retención (shell_command)", "NO configurada — los videos no se borran", False)
+    _row(
+        "Automatización de purga",
+        "SÍ (llama a shell_command.limpiar_videos_antiguos)"
+        if status.automation_present
+        else "NO — el shell_command nunca se ejecuta",
+        status.automation_present,
+    )
+    _row(
+        "Carpeta en el controlador",
+        status.media_host_dir or f"{status.media_dir} solo dentro del contenedor (no persistente)",
+        bool(status.media_host_dir),
+    )
+    if not status.media_exists:
+        _row("Videos", "la carpeta no existe", False)
+    elif status.total_mb >= 0:
+        count = f" en {status.video_count} video(s)" if status.video_count >= 0 else ""
+        _row("Tamaño de la carpeta", f"{status.total_mb} MB{count}")
+    if status.expired_count > 0:
+        _row(
+            "Pendientes de borrar",
+            f"{status.expired_count} video(s), ~{status.expired_mb} MB",
+            False,
+        )
+    elif status.expired_count == 0:
+        _row("Pendientes de borrar", "ninguno")
+    if status.free_mb >= 0:
+        _row("Espacio libre en disco", f"{status.free_mb} MB")
+
+    if status.error:
+        body.append(f"\n{status.error}\n", style="bold red")
+    if status.stats_error:
+        body.append(f"\nNo se pudo medir la carpeta: {status.stats_error}\n", style="bold red")
+
+    console.print(Panel(body, border_style=border, box=box.ROUNDED, padding=(1, 2)))
 
 
 def panel_yaml_content(content: str, path: str, max_lines: int = 400) -> None:
@@ -1880,7 +2014,11 @@ def panel_maintenance(status: MaintenanceStatus) -> None:
     db_alert = status.ha_db_alert
     _row("Base Datos HA", f"{status.ha_db_size_mb:.1f} MB", alert=db_alert)
     if db_alert:
-        body.append("  ⚠ DB > 500MB: configure 'purge_keep_days' en HA.\n", style="warning")
+        body.append(
+            "  ⚠ DB > 500MB: reduzca los días en Home Assistant → Configuración HTTP, "
+            "Proxy y Discovery → 13 Historial.\n",
+            style="warning",
+        )
 
     if status.nested_config_detected:
         body.append("\n[bold red]⚠ BASURA DETECTADA:[/bold red] Carpeta /config/config/ duplicada.\n", style="error")

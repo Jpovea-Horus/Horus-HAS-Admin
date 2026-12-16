@@ -36,6 +36,7 @@ def menu_cloudflare_remote(api: HasControllerAPI) -> None:
         if not status.installed:
             opts.append(("2", "Instalar cloudflared"))
         else:
+            opts.append(("2", "Actualizar cloudflared (apt)"))
             opts.append(("3", "Eliminar cloudflared (Uninstall)"))
         opts.append(("4", "Aplicar trusted_proxies en HA (evitar error 400)"))
         opts.append(("", ""))
@@ -56,6 +57,15 @@ def menu_cloudflare_remote(api: HasControllerAPI) -> None:
                 if confirm("¿Desea instalar cloudflared en el controlador?", default=False):
                     with working("Instalando cloudflared y aplicando trusted_proxies…"):
                         success(api.install_cloudflare())
+            elif op == "2" and status.installed:
+                warning(
+                    "Se actualizará cloudflared desde el repo oficial de Cloudflare "
+                    "(apt) y se reiniciará el servicio si está activo. "
+                    "El túnel puede interrumpirse unos segundos."
+                )
+                if confirm("¿Actualizar cloudflared en el controlador?", default=True):
+                    with working("Actualizando cloudflared…"):
+                        success(api.update_cloudflare())
             elif op == "3" and status.installed:
                 if confirm("¿Desea eliminar cloudflared del controlador?", default=False):
                     with working("Eliminando cloudflared…"):
@@ -72,7 +82,6 @@ def menu_cloudflare_remote(api: HasControllerAPI) -> None:
                 warning("Opción no válida.")
         except Exception as exc:
             error(str(exc))
-
 
 def menu_zerotier(api: HasControllerAPI) -> None:
     section("ZeroTier")
@@ -561,6 +570,11 @@ def menu_error_correction(api: HasControllerAPI) -> None:
                 ("5", "Reparar registro HA (Fix Registry/Integraciones) - Soluciona errores en la base de datos de integraciones"),
                 ("6", "Limpiar residuos de Base de Datos (Fix Historial) - Arregla historiales que no cargan"),
                 ("7", "Reloj / NTP - Revisar y corregir la hora del controlador"),
+                ("8", "HA Cloudflare 400 (trusted_proxies) - Corrige Bad Request al entrar por túnel"),
+                ("9", "Panel Z-Wave JS UI (proxy /zwave-ui-proxy/) - Sustituye el túnel zwave-*"),
+                ("10", "Panel Z-Wave JS UI (reinstalar) - Sube JS, proxy y zwave_ui_proxy:"),
+                ("11", "Parche helper_manager (path-traversal) - Verifica _horus_safe_path e instala 1.4.1+"),
+                ("12", "HA seguridad (mín. 2026.12.2) - Solo propone update si la versión actual es menor"),
                 ("", ""),
                 ("0", "Volver al menú principal"),
             ],
@@ -602,5 +616,176 @@ def menu_error_correction(api: HasControllerAPI) -> None:
                     error(str(exc))
         elif op == "7":
             menu_clock(api)
+        elif op == "8":
+            _fix_ha_cloudflare_400(api)
+        elif op == "9":
+            _fix_cloudflare_zwave_ingress(api)
+        elif op == "10":
+            _fix_zwave_panel_lan(api)
+        elif op == "11":
+            _fix_helper_manager_path_traversal(api)
+        elif op == "12":
+            _fix_ha_security_baseline(api)
         else:
             warning("Opción no válida.")
+
+
+def _fix_ha_cloudflare_400(api: HasControllerAPI) -> None:
+    """Error 400 Bad Request al abrir HA por Cloudflare (trusted_proxies)."""
+    warning(
+        "Se escribirá use_x_forwarded_for + trusted_proxies 127.0.0.1/32 y ::1/128 "
+        "en .storage/http (stable). Detener HA antes de escribir evita que lo sobrescriba. "
+        "JSON debe ir con comillas válidas (escritura vía Python remoto)."
+    )
+    if not confirm("¿Aplicar trusted_proxies y reiniciar Home Assistant?", default=True):
+        return
+    try:
+        with working("Escribiendo .storage/http y reiniciando HA…"):
+            success(api.ensure_ha_trusted_proxies(restart=True, force=True))
+    except HasApiError as exc:
+        error(str(exc))
+
+
+def _fix_cloudflare_zwave_ingress(api: HasControllerAPI) -> None:
+    """El túnel zwave-* ya no se crea. Instala el proxy dentro de HA."""
+    warning(
+        "El hostname zwave-<host>.rhorus.com no se vuelve a crear. "
+        "El panel queda en /zwave-ui-panel y el iframe apunta a /zwave-ui-proxy/."
+    )
+    _fix_zwave_panel_lan(api)
+
+
+def _fix_zwave_panel_lan(api: HasControllerAPI) -> None:
+    """Sube el panel y el proxy inverso. No abre :8091 ni crea zwave-*."""
+    from paths import get_local_zwave_panel_source
+
+    default_local = get_local_zwave_panel_source()
+    warning(
+        "Se sube zwave-panel.js (iframe solo /zwave-ui-proxy/), "
+        "custom_components/zwave_ui_proxy y zwave_ui_proxy: en configuration.yaml. "
+        "El query del JS pasa a ?v=4. Reinicie HA para cargar la integración."
+    )
+    info(f"Fuente local por defecto: {default_local or '(no encontrada)'}")
+    local = ask(
+        "Ruta local panel_zwave_js_ui o zwave-panel.js",
+        default=default_local or "",
+    )
+    if not local:
+        warning("Ruta vacía: cancelado.")
+        return
+    restart = confirm("¿Reiniciar HA tras instalar el panel (recomendado)?", default=True)
+    if not confirm(f"¿Subir e instalar panel desde '{local}'?", default=True):
+        return
+    try:
+        with working("Instalando panel Z-Wave JS UI…"):
+            success(api.install_zwave_panel(local, restart=restart))
+    except Exception as exc:
+        error(str(exc))
+
+
+def _fix_helper_manager_path_traversal(api: HasControllerAPI) -> None:
+    """Parche seguridad: path traversal en helper_manager/views.py."""
+    from paths import get_local_helper_manager_patched_source
+
+    try:
+        with working("Verificando parche path-traversal en helper_manager…"):
+            ok, detail = api.helper_manager_has_path_traversal_patch()
+    except HasApiError as exc:
+        error(str(exc))
+        return
+
+    if ok:
+        success(detail)
+        if not confirm("¿Reinstalar de todos modos desde la copia local parchada?", default=False):
+            return
+    else:
+        warning(detail)
+        warning(
+            "Sin _horus_safe_path un path manipulado puede leer/escribir fuera del "
+            "directorio permitido del helper. Se recomienda instalar helper_manager 1.4.1+ parchado."
+        )
+
+    default_local = get_local_helper_manager_patched_source()
+    info(f"Fuente local parchada: {default_local or '(no encontrada)'}")
+    local = ask("Ruta local helper_manager parchado", default=default_local or "")
+    if not local:
+        warning("Ruta vacía: cancelado.")
+        return
+    if not confirm(f"¿Subir '{local}' → custom_components/helper_manager?", default=True):
+        return
+    try:
+        with working("Instalando helper_manager parchado…"):
+            success(api.install_helper_manager(local, replace=True))
+        with working("Reverificando parche…"):
+            ok2, detail2 = api.helper_manager_has_path_traversal_patch()
+        if ok2:
+            success(detail2)
+        else:
+            error(detail2)
+        if confirm("¿Reiniciar Home Assistant ahora?", default=True):
+            with working("Reiniciando Home Assistant…"):
+                success(api.restart_ha())
+    except Exception as exc:
+        error(str(exc))
+
+
+def _parse_ha_version_tuple(version: str) -> tuple[int, ...] | None:
+    raw = (version or "").strip()
+    if not raw:
+        return None
+    parts: list[int] = []
+    for piece in raw.split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts) if parts else None
+
+
+def _fix_ha_security_baseline(api: HasControllerAPI) -> None:
+    """Solo propone actualizar HA si está bajo el mínimo de seguridad 2026.12.2."""
+    from ha_profiles import load_profiles
+    from menus.ha_update import _run_profile, _show_status
+
+    min_secure = (2026, 12, 2)
+    min_label = "2026.12.2"
+    try:
+        with working("Leyendo versión HA / Z-Wave del controlador…"):
+            st = api.get_ha_update_status()
+    except HasApiError as exc:
+        error(str(exc))
+        return
+
+    _show_status(st)
+    current = _parse_ha_version_tuple(st.ha_version)
+    if current is None:
+        warning("No se pudo parsear la versión de HA. Revise el compose/contenedor.")
+        return
+    if current >= min_secure:
+        success(
+            f"HA {st.ha_version} cumple el mínimo de seguridad ({min_label}). "
+            "No hace falta actualizar solo por este motivo."
+        )
+        return
+
+    warning(
+        f"HA {st.ha_version} < {min_label}. Se recomienda el perfil de seguridad "
+        f"(mitiga riesgo orjson/CVE). Solo se actualiza si usted lo confirma."
+    )
+    if not confirm(
+        "¿Continuar al flujo de update 2026.12.2 + Z-Wave JS UI 11.28.0?",
+        default=False,
+    ):
+        info("Omitido. Puede hacerlo luego en el menú de actualización HA.")
+        return
+
+    profiles = [p for p in load_profiles() if p.ha == min_label]
+    if not profiles:
+        profiles = [p for p in load_profiles() if p.id.startswith("ha-2026.12.2")]
+    if not profiles:
+        error("No hay perfil 2026.12.2 en el catálogo local.")
+        return
+    try:
+        _run_profile(api, profiles[0], st)
+    except Exception as exc:
+        error(str(exc))

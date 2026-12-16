@@ -8,8 +8,8 @@ import shlex
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from exceptions import SSHCommandError
-from models import HaConfigurationStatus
+from exceptions import SSHCommandError, ValidationError
+from models import CameraVideoStatus, HaConfigurationStatus, HaRecorderStatus
 
 if TYPE_CHECKING:
     from ssh_client import SSHClient
@@ -96,6 +96,27 @@ LEGACY_HTTP_YAML = """http:
 _YAML_PROXY_V4 = re.compile(r"(?m)^\s*-\s*127\.0\.0\.1(?:/32)?\s*$")
 _YAML_PROXY_V6 = re.compile(r"(?m)^\s*-\s*::1(?:/128)?\s*$")
 
+RECORDER_MIN_KEEP_DAYS = 1
+RECORDER_MAX_KEEP_DAYS = 365
+_RECORDER_KEY_RE = re.compile(r"(?m)^recorder:(?P<rest>[^\n]*)$")
+_RECORDER_KEEP_DAYS_RE = re.compile(r"(?m)^([ \t]+purge_keep_days:)[ \t]*(?P<val>[^#\n]*)")
+_RECORDER_AUTO_PURGE_RE = re.compile(r"(?m)^([ \t]+auto_purge:)[ \t]*(?P<val>[^#\n]*)")
+_RECORDER_DB_URL_RE = re.compile(r"(?m)^[ \t]+db_url:")
+_RECORDER_BARE_RE = re.compile(r"(?m)^recorder:[ \t]*\n(?![ \t]+\S)")
+
+CAMERA_MEDIA_DIR = "/media"
+CAMERA_VIDEO_MIN_MINUTES = 60
+CAMERA_VIDEO_MAX_MINUTES = 90 * 1440
+_CAMERA_MARKER = "# --- HORUS_CAMERA_SYSTEM ---"
+_CAMERA_AUTOMATION_ID = "horus_limpiar_videos_antiguos"
+_VIDEO_PURGE_KEY = "limpiar_videos_antiguos"
+_VIDEO_PURGE_SERVICE = f"shell_command.{_VIDEO_PURGE_KEY}"
+_VIDEO_PURGE_RE = re.compile(
+    rf"(?m)^(?P<pre>[ \t]+{_VIDEO_PURGE_KEY}:[^\n]*-mmin \+)(?P<min>\d+)"
+)
+_VIDEO_PURGE_KEY_RE = re.compile(rf"(?m)^[ \t]+{_VIDEO_PURGE_KEY}:")
+_SHELL_COMMAND_KEY_RE = re.compile(r"(?m)^shell_command:(?P<rest>[^\n]*)$")
+
 _AUTOMATION_INCLUDE_RE = re.compile(
     r"(?m)^automation:\s*!include\s+automations\.yaml\s*(?:#.*)?$"
 )
@@ -120,6 +141,61 @@ _YAML_DELETE_TARGETS = frozenset(
         "configuration.yaml",
     }
 )
+
+_CAMERA_AUTOMATION_YAML = f"""- id: {_CAMERA_AUTOMATION_ID}
+  alias: Horus - Limpiar videos antiguos de cámaras
+  description: Borra los .mp4 de {CAMERA_MEDIA_DIR} más antiguos que la retención configurada.
+  mode: single
+  trigger:
+  - platform: time_pattern
+    minutes: "15"
+  action:
+  - service: {_VIDEO_PURGE_SERVICE}
+"""
+
+
+def _video_purge_cmd(minutes: int) -> str:
+    return f'find {CAMERA_MEDIA_DIR}/ -type f -name "*.mp4" -mmin +{minutes} -exec rm {{}} \\;'
+
+
+def _camera_stats_script(media: str, minutes: int) -> str:
+    """Script POSIX (GNU o BusyBox): tamaño, nº de videos, vencidos y espacio libre."""
+    script = (
+        f"M={shlex.quote(media)}; "
+        '[ -d "$M" ] || { echo NODIR; exit 0; }; '
+        'echo "TOTAL=$(du -sm "$M" 2>/dev/null | cut -f1)"; '
+        "echo \"VIDEOS=$(find \"$M\" -type f -name '*.mp4' 2>/dev/null | wc -l)\"; "
+    )
+    if minutes > 0:
+        script += (
+            f"find \"$M\" -type f -name '*.mp4' -mmin +{minutes} -exec du -k {{}} + 2>/dev/null "
+            "| awk '{s+=$1; n++} END {print \"EXPIRED=\" n+0 \" \" int(s/1024)}'; "
+        )
+    return script + "echo \"FREE=$(df -Pm \"$M\" 2>/dev/null | awk 'NR==2 {print $4}')\""
+
+
+def _camera_purge_script(media: str, minutes: int) -> str:
+    return (
+        f"M={shlex.quote(media)}; "
+        '[ -d "$M" ] || { echo NODIR; exit 0; }; '
+        f"N=$(find \"$M\" -type f -name '*.mp4' -mmin +{minutes} 2>/dev/null | wc -l); "
+        f"find \"$M\" -type f -name '*.mp4' -mmin +{minutes} -exec rm -f {{}} + 2>/dev/null; "
+        'echo "DELETED=$N"'
+    )
+
+
+def format_retention(minutes: int) -> str:
+    if minutes % 1440 == 0:
+        days = minutes // 1440
+        return f"{days} día" if days == 1 else f"{days} días"
+    if minutes % 60 == 0:
+        return f"{minutes // 60} h"
+    return f"{minutes} min"
+
+
+def _int_or(value: str, default: int = -1) -> int:
+    value = value.strip()
+    return int(value) if value.isdigit() else default
 
 
 class HaConfigManager:
@@ -939,6 +1015,7 @@ print(str(removed))
                 "No se pudo modificar configuration.yaml: "
                 "no se encontró default_config ni el bloque Horus de discovery."
             )
+        new_content = self._carry_recorder(raw, new_content)
 
         backup_path = path + ".bak.horus.discovery"
         backup = self.ssh.run(
@@ -982,7 +1059,7 @@ print(str(removed))
         raw = self.ssh.run(f"cat {shlex.quote(path)}").stdout
         if not raw.strip():
             raise SSHCommandError(f"configuration.yaml vacío: {path}")
-        new_content = self._insert_core_block(raw)
+        new_content = self._carry_recorder(raw, self._insert_core_block(raw))
 
         backup_path = self._backup_remote(path, ".bak.horus.core")
         self._write_remote_file(path, new_content)
@@ -1000,6 +1077,392 @@ print(str(removed))
         if restart:
             msg = f"{msg} {self.restart_ha()}"
         return msg
+
+    def get_recorder_status(self) -> HaRecorderStatus:
+        """Días de retención del historial (recorder) y tamaño de home-assistant_v2.db."""
+        config_dir = self._detect_config_dir()
+        status = HaRecorderStatus(
+            yaml_path=f"{config_dir}/configuration.yaml",
+            db_path=f"{config_dir}/home-assistant_v2.db",
+        )
+        raw = self.ssh.run(f"cat {shlex.quote(status.yaml_path)} 2>/dev/null").stdout
+        self._fill_recorder_status(status, raw)
+
+        db = self.ssh.run(
+            f"du -m {shlex.quote(status.db_path)} 2>/dev/null | cut -f1", use_sudo=True
+        ).stdout.strip()
+        if db.isdigit():
+            status.db_mb = int(db)
+        free = self.ssh.run(
+            f"df -Pm {shlex.quote(config_dir)} 2>/dev/null | awk 'NR==2 {{print $4}}'"
+        ).stdout.strip()
+        if free.isdigit():
+            status.free_mb = int(free)
+        return status
+
+    def set_recorder_keep_days(self, days: int, restart: bool = False) -> str:
+        """Fija recorder.purge_keep_days en configuration.yaml (backup .bak.horus.recorder)."""
+        if not RECORDER_MIN_KEEP_DAYS <= days <= RECORDER_MAX_KEEP_DAYS:
+            raise ValidationError(
+                f"Los días deben estar entre {RECORDER_MIN_KEEP_DAYS} y {RECORDER_MAX_KEEP_DAYS}."
+            )
+        path = f"{self._detect_config_dir()}/configuration.yaml"
+        raw = self.ssh.run(f"cat {shlex.quote(path)} 2>/dev/null").stdout
+        if not raw.strip():
+            raise SSHCommandError(
+                f"No hay configuration.yaml usable en {path}. "
+                "Aplique primero la plantilla base o configure HA."
+            )
+
+        current = HaRecorderStatus()
+        self._fill_recorder_status(current, raw)
+        if current.error:
+            raise SSHCommandError(current.error)
+        if current.keep_days_explicit and current.purge_keep_days == days and current.auto_purge:
+            return f"La retención ya está en {days} días. Sin cambios."
+
+        new_content = self._patch_recorder_yaml(raw, days)
+        backup_path = self._backup_remote(path, ".bak.horus.recorder")
+        self._write_remote_file(path, new_content)
+
+        verify = HaRecorderStatus()
+        self._fill_recorder_status(
+            verify, self.ssh.run(f"cat {shlex.quote(path)} 2>/dev/null").stdout
+        )
+        if not verify.keep_days_explicit or verify.purge_keep_days != days:
+            raise SSHCommandError(
+                f"Se escribió el YAML pero purge_keep_days no quedó en {days}. "
+                f"Revise {path} (backup: {backup_path})."
+            )
+
+        msg = (
+            f"Retención del historial: {current.purge_keep_days} → {days} días. "
+            f"Backup: {backup_path}."
+        )
+        if not current.auto_purge:
+            msg += " auto_purge reactivado."
+        if restart:
+            msg = f"{msg} {self.restart_ha()}"
+        return msg
+
+    @staticmethod
+    def _recorder_section(raw: str) -> tuple[int, int, str] | None:
+        """(inicio, fin, resto de la línea) del bloque `recorder:` de nivel raíz."""
+        m = _RECORDER_KEY_RE.search(raw)
+        if not m:
+            return None
+        end = m.end()
+        pos = end + 1
+        while pos < len(raw):
+            nl = raw.find("\n", pos)
+            line_end = len(raw) if nl == -1 else nl
+            line = raw[pos:line_end]
+            if line.strip():
+                if not line[0].isspace():
+                    break
+                end = line_end
+            pos = line_end + 1
+        return m.start(), end, m.group("rest")
+
+    @classmethod
+    def _fill_recorder_status(cls, status: HaRecorderStatus, raw: str) -> None:
+        section = cls._recorder_section(raw or "")
+        if section is None:
+            return
+        start, end, rest = section
+        inline = rest.split("#", 1)[0].strip()
+        if inline:
+            status.error = (
+                f"recorder está definido como '{inline}' en configuration.yaml; "
+                "ajuste purge_keep_days a mano en ese archivo."
+            )
+            return
+        body = raw[start:end]
+        days = _RECORDER_KEEP_DAYS_RE.search(body)
+        if days and days.group("val").strip().isdigit():
+            status.purge_keep_days = int(days.group("val").strip())
+            status.keep_days_explicit = True
+        auto = _RECORDER_AUTO_PURGE_RE.search(body)
+        if auto:
+            status.auto_purge = auto.group("val").strip().lower() not in ("false", "no", "off")
+        status.custom_db_url = bool(_RECORDER_DB_URL_RE.search(body))
+
+    @classmethod
+    def _patch_recorder_yaml(cls, raw: str, days: int) -> str:
+        content = raw if raw.endswith("\n") else raw + "\n"
+        section = cls._recorder_section(content)
+        if section is None:
+            return content.rstrip("\n") + f"\n\nrecorder:\n  purge_keep_days: {days}\n"
+
+        start, end, _rest = section
+        body = content[start:end]
+        if _RECORDER_KEEP_DAYS_RE.search(body):
+            body = _RECORDER_KEEP_DAYS_RE.sub(rf"\g<1> {days}", body, count=1)
+        else:
+            head, sep, children = body.partition("\n")
+            indent = re.search(r"(?m)^([ \t]+)\S", children)
+            pad = indent.group(1) if indent else "  "
+            body = f"{head}\n{pad}purge_keep_days: {days}" + (sep + children if sep else "")
+        body = _RECORDER_AUTO_PURGE_RE.sub(r"\g<1> true", body, count=1)
+        return content[:start] + body + content[end:]
+
+    @classmethod
+    def _carry_recorder(cls, old: str, new: str) -> str:
+        """Conserva purge_keep_days si se regeneró el bloque que contenía `recorder:`."""
+        if len(_RECORDER_KEY_RE.findall(new)) > 1:
+            new = _RECORDER_BARE_RE.sub("", new, count=1)
+        before = HaRecorderStatus()
+        cls._fill_recorder_status(before, old)
+        if not before.keep_days_explicit:
+            return new
+        after = HaRecorderStatus()
+        cls._fill_recorder_status(after, new)
+        if after.keep_days_explicit or after.error:
+            return new
+        return cls._patch_recorder_yaml(new, before.purge_keep_days)
+
+    def get_camera_video_status(self) -> CameraVideoStatus:
+        """Retención de videos (shell_command) y tamaño de /media de las cámaras."""
+        config_dir = self._detect_config_dir()
+        status = CameraVideoStatus(
+            yaml_path=f"{config_dir}/configuration.yaml", media_dir=CAMERA_MEDIA_DIR
+        )
+        raw = self.ssh.run(f"cat {shlex.quote(status.yaml_path)} 2>/dev/null").stdout
+        self._fill_camera_yaml_status(status, raw)
+        autos = self.ssh.run(
+            f"cat {shlex.quote(config_dir + '/automations.yaml')} 2>/dev/null"
+        ).stdout
+        status.automation_present = _VIDEO_PURGE_SERVICE in autos
+
+        status.media_host_dir = self._detect_mount_source(CAMERA_MEDIA_DIR)
+        try:
+            res = self._run_media_script(
+                _camera_stats_script(self._media_path(status), status.keep_minutes),
+                status.media_host_dir,
+            )
+        except SSHCommandError as exc:
+            status.stats_error = str(exc)
+            return status
+        if not res.ok and not res.stdout.strip():
+            status.stats_error = (res.stderr or "sin respuesta").strip()
+            return status
+        for line in res.stdout.splitlines():
+            key, _, val = line.strip().partition("=")
+            if key == "NODIR":
+                status.media_exists = False
+            elif key == "TOTAL":
+                status.total_mb = _int_or(val)
+            elif key == "VIDEOS":
+                status.video_count = _int_or(val)
+            elif key == "FREE":
+                status.free_mb = _int_or(val)
+            elif key == "EXPIRED":
+                count, _, mb = val.partition(" ")
+                status.expired_count = _int_or(count)
+                status.expired_mb = _int_or(mb)
+        return status
+
+    def list_camera_videos(self, limit: int = 50) -> list[dict]:
+        """Lista los archivos .mp4 en /media con detalles (nombre, tamaño, fecha)."""
+        host_dir = self._detect_mount_source(CAMERA_MEDIA_DIR)
+        media = host_dir or CAMERA_MEDIA_DIR
+        # ls -dt ordena por fecha (nuevo primero). %s = tamaño bytes, %n = nombre, %y = fecha mod.
+        # Usamos find + stat para ser más robustos en POSIX.
+        script = (
+            f"M={shlex.quote(media)}; "
+            '[ -d "$M" ] || { echo NODIR; exit 0; }; '
+            f"find \"$M\" -type f -name '*.mp4' -printf '%T@|%s|%p\\n' 2>/dev/null "
+            f"| sort -rn | head -n {limit}"
+        )
+        res = self._run_media_script(script, host_dir)
+        if not res.ok or "NODIR" in res.stdout:
+            return []
+
+        videos = []
+        for line in res.stdout.splitlines():
+            parts = line.strip().split("|")
+            if len(parts) != 3:
+                continue
+            ts_str, size_str, full_path = parts
+            try:
+                ts = float(ts_str)
+                size_bytes = int(size_str)
+                dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                name = full_path.rsplit("/", 1)[-1]
+                videos.append({
+                    "name": name,
+                    "path": full_path,
+                    "size_mb": round(size_bytes / (1024 * 1024), 2),
+                    "date": dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    "timestamp": ts
+                })
+            except ValueError:
+                continue
+        return videos
+
+    def set_camera_video_keep(self, minutes: int, restart: bool = False) -> str:
+        """Fija el -mmin de shell_command.limpiar_videos_antiguos (backup .bak.horus.camera)."""
+        self._validate_camera_minutes(minutes)
+        path = f"{self._detect_config_dir()}/configuration.yaml"
+        raw = self.ssh.run(f"cat {shlex.quote(path)} 2>/dev/null").stdout
+        if not raw.strip():
+            raise SSHCommandError(
+                f"No hay configuration.yaml usable en {path}. "
+                "Aplique primero la plantilla base o configure HA."
+            )
+
+        current = CameraVideoStatus()
+        self._fill_camera_yaml_status(current, raw)
+        if current.error:
+            raise SSHCommandError(current.error)
+        if current.command_present and current.keep_minutes == minutes:
+            return f"La retención de videos ya está en {format_retention(minutes)}. Sin cambios."
+
+        new_content = self._patch_camera_yaml(raw, minutes)
+        backup_path = self._backup_remote(path, ".bak.horus.camera")
+        self._write_remote_file(path, new_content)
+
+        verify = CameraVideoStatus()
+        self._fill_camera_yaml_status(
+            verify, self.ssh.run(f"cat {shlex.quote(path)} 2>/dev/null").stdout
+        )
+        if verify.keep_minutes != minutes:
+            raise SSHCommandError(
+                f"Se escribió el YAML pero {_VIDEO_PURGE_KEY} no quedó en {minutes} min. "
+                f"Revise {path} (backup: {backup_path})."
+            )
+
+        before = format_retention(current.keep_minutes) if current.command_present else "sin purga"
+        msg = (
+            f"Retención de videos: {before} → {format_retention(minutes)}. "
+            f"Backup: {backup_path}."
+        )
+        if restart:
+            msg = f"{msg} {self.restart_ha()}"
+        return msg
+
+    def purge_camera_videos_now(self, minutes: int) -> str:
+        """Borra ya los .mp4 de /media más antiguos que `minutes`."""
+        self._validate_camera_minutes(minutes)
+        host_dir = self._detect_mount_source(CAMERA_MEDIA_DIR)
+        media = host_dir or CAMERA_MEDIA_DIR
+        res = self._run_media_script(_camera_purge_script(media, minutes), host_dir)
+        out = res.stdout.strip()
+        if "NODIR" in out:
+            raise SSHCommandError(f"No existe la carpeta {media}.")
+        m = re.search(r"DELETED=(\d+)", out)
+        if not m:
+            detail = (res.stderr or out or "sin respuesta").strip()
+            raise SSHCommandError(f"No se pudo purgar {media}: {detail}")
+        return (
+            f"Eliminados {m.group(1)} video(s) con más de {format_retention(minutes)} en {media}."
+        )
+
+    def ensure_camera_purge_automation(self) -> str:
+        """Añade a automations.yaml la automatización horaria que llama al shell_command."""
+        config_dir = self._detect_config_dir()
+        if not self.get_status().has_automation_include:
+            raise SSHCommandError(
+                "configuration.yaml no carga automations.yaml. "
+                "Use 'Reparar includes (automation/script/scene)' primero."
+            )
+        path = f"{config_dir}/automations.yaml"
+        raw = self.ssh.run(f"cat {shlex.quote(path)} 2>/dev/null").stdout
+        if _VIDEO_PURGE_SERVICE in raw:
+            return f"automations.yaml ya llama a {_VIDEO_PURGE_SERVICE}. Sin cambios."
+
+        if raw.strip() in ("", "[]"):
+            new_content = _CAMERA_AUTOMATION_YAML
+        else:
+            new_content = raw.rstrip("\n") + "\n" + _CAMERA_AUTOMATION_YAML
+        backup_path = self._backup_remote(path, ".bak.horus.camera")
+        self._write_remote_file(path, new_content)
+        return (
+            f"Automatización '{_CAMERA_AUTOMATION_ID}' añadida (cada hora, minuto 15). "
+            f"Backup: {backup_path}."
+        )
+
+    @staticmethod
+    def _validate_camera_minutes(minutes: int) -> None:
+        if not CAMERA_VIDEO_MIN_MINUTES <= minutes <= CAMERA_VIDEO_MAX_MINUTES:
+            raise ValidationError(
+                f"La retención debe estar entre {format_retention(CAMERA_VIDEO_MIN_MINUTES)} "
+                f"y {format_retention(CAMERA_VIDEO_MAX_MINUTES)}."
+            )
+
+    @staticmethod
+    def _media_path(status: CameraVideoStatus) -> str:
+        return status.media_host_dir or status.media_dir
+
+    def _run_media_script(self, script: str, host_dir: str):
+        """Ejecuta en el host si /media está montado; si no, dentro del contenedor de HA."""
+        if host_dir:
+            return self.ssh.run(f"sh -c {shlex.quote(script)}", use_sudo=True, timeout=300)
+        container = self._detect_container()
+        if not container:
+            raise SSHCommandError(
+                f"{CAMERA_MEDIA_DIR} no está montado en el host y Home Assistant no está "
+                "en ejecución; no se puede leer la carpeta de videos."
+            )
+        return self.ssh.run(
+            f"docker exec {shlex.quote(container)} sh -c {shlex.quote(script)}", timeout=300
+        )
+
+    @staticmethod
+    def _fill_camera_yaml_status(status: CameraVideoStatus, raw: str) -> None:
+        raw = raw or ""
+        m = _VIDEO_PURGE_RE.search(raw)
+        if m:
+            status.command_present = True
+            status.keep_minutes = int(m.group("min"))
+            return
+        if _VIDEO_PURGE_KEY_RE.search(raw):
+            status.command_present = True
+            status.error = (
+                f"{_VIDEO_PURGE_KEY} existe pero sin '-mmin +N'; ajústelo a mano en "
+                "configuration.yaml."
+            )
+            return
+        sc = _SHELL_COMMAND_KEY_RE.search(raw)
+        inline = sc.group("rest").split("#", 1)[0].strip() if sc else ""
+        if inline:
+            status.error = (
+                f"shell_command está definido como '{inline}' en configuration.yaml; "
+                f"configure {_VIDEO_PURGE_KEY} a mano en ese archivo."
+            )
+
+    @staticmethod
+    def _patch_camera_yaml(raw: str, minutes: int) -> str:
+        content = raw if raw.endswith("\n") else raw + "\n"
+        if _VIDEO_PURGE_RE.search(content):
+            return _VIDEO_PURGE_RE.sub(rf"\g<pre>{minutes}", content, count=1)
+
+        cmd = _video_purge_cmd(minutes)
+        sc = _SHELL_COMMAND_KEY_RE.search(content)
+        if sc is None:
+            return (
+                content.rstrip("\n")
+                + f"\n\n{_CAMERA_MARKER}\nshell_command:\n    {_VIDEO_PURGE_KEY}: '{cmd}'\n"
+            )
+        children = content[sc.end():]
+        indent = re.match(r"\n(?:[ \t]*\n)*([ \t]+)\S", children)
+        pad = indent.group(1) if indent else "    "
+        return content[:sc.end()] + f"\n{pad}{_VIDEO_PURGE_KEY}: '{cmd}'" + children
+
+    def _detect_mount_source(self, destination: str) -> str:
+        """Ruta del host montada en `destination` dentro del contenedor de HA ('' si no hay)."""
+        container = self._detect_container(include_stopped=True)
+        if not container:
+            return ""
+        inspect = self.ssh.run(
+            f"docker inspect {shlex.quote(container)} "
+            "--format '{{range .Mounts}}{{.Destination}}|{{.Source}}{{\"\\n\"}}{{end}}'"
+        )
+        for line in inspect.stdout.splitlines():
+            dest, sep, source = line.partition("|")
+            if sep and dest.strip().rstrip("/") == destination and source.strip():
+                return source.strip()
+        return ""
 
     @staticmethod
     def _insert_core_block(raw: str) -> str:

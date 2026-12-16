@@ -20,7 +20,15 @@ cmd /c "scripts\build_exe.bat < nul"
 
 ## Si falla con `PermissionError: [WinError 5] ... Gestor Nexxo 800.exe`
 
-La app está abierta. **No mates el proceso sin preguntar** (puede tener una sesión SSH o una actualización en curso). Pide al usuario que la cierre y reintenta el build.
+La app (u otro proceso) tiene el `.exe` bloqueado. **Ciérrala forzado sin preguntar** y reintenta el build:
+
+```powershell
+Stop-Process -Name "Gestor Nexxo 800" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+cmd /c "scripts\build_exe.bat < nul"
+```
+
+Esto aplica a cualquier app que bloquee archivos necesarios para compilar o actualizar: ciérrala con `Stop-Process -Force` y continúa. Avisa en el resumen final qué proceso se cerró.
 
 ## No recompilar
 

@@ -12,6 +12,7 @@ Uso programático:
 
 from __future__ import annotations
 
+import shlex
 from typing import Callable, Optional
 
 from backup_manager import BackupManager, MaintenanceManager
@@ -35,15 +36,18 @@ from debian_repair_manager import DebianRepairManager
 from nexxo_led_manager import NexxoLedManager
 from remote_backup_manager import RemoteBackupManager
 from self_heal_manager import SelfHealManager
+from ssh_access_manager import SshAccessManager, SshKeyStatus, test_ssh_key_login
 from support_manager import SupportManager
 from zwave_panel_manager import ZwavePanelManager
 from models import (
     BackupEntry,
     BackupManagerStatus,
+    CameraVideoStatus,
     CellularStatus,
     ClockStatus,
     SystemHealthStatus,
     HaConfigurationStatus,
+    HaRecorderStatus,
     HaThemeStatus,
     HaUpdatePlan,
     HaUpdateProfile,
@@ -115,6 +119,7 @@ class HasControllerAPI:
         self.maintenance = MaintenanceManager(self.ssh)
         self.ha_update = HaUpdateManager(self.ssh, self.maintenance, self.horus_backup)
         self.support = SupportManager(self.ssh, self.ha_config, self.self_heal)
+        self.ssh_access = SshAccessManager(self.ssh)
         self._session: Optional[SessionInfo] = None
 
     @property
@@ -129,18 +134,61 @@ class HasControllerAPI:
         self,
         user: str,
         host: str,
-        password: str,
+        password: str = "",
         port: int = 22,
         use_cloudflare: bool = False,
+        key_path: Optional[str] = None,
+        key_passphrase: Optional[str] = None,
     ) -> SessionInfo:
         self._session = self.ssh.connect(
-            user, host, password, port=port, use_cloudflare=use_cloudflare
+            user,
+            host,
+            password,
+            port=port,
+            use_cloudflare=use_cloudflare,
+            key_path=key_path,
+            key_passphrase=key_passphrase,
         )
         return self._session
 
     def disconnect(self) -> None:
         self.ssh.disconnect()
         self._session = None
+
+    def get_ssh_key_status(
+        self,
+        *,
+        target_user: str = "",
+        pub_path: str = "",
+        private_hint: str = "",
+    ) -> SshKeyStatus:
+        return self.ssh_access.get_status(
+            target_user=target_user,
+            pub_path=pub_path,
+            private_hint=private_hint,
+        )
+
+    def install_ssh_pubkey(self, pub_path: str, *, target_user: str = "") -> str:
+        return self.ssh_access.install_pubkey(pub_path, target_user=target_user)
+
+    def test_ssh_key_login(
+        self,
+        *,
+        user: str,
+        host: str,
+        key_path: str,
+        use_cloudflare: bool = False,
+        key_passphrase: Optional[str] = None,
+    ) -> str:
+        """Prueba login con llave en sesión aparte (no cierra la sesión actual)."""
+        return test_ssh_key_login(
+            user=user,
+            host=host,
+            key_path=key_path,
+            use_cloudflare=use_cloudflare,
+            key_passphrase=key_passphrase,
+            timeout=self.ssh._timeout,
+        )
 
     def get_network_summary(self) -> NetworkStatus:
         return self.network.get_status()
@@ -395,6 +443,23 @@ class HasControllerAPI:
     def remove_helper_manager(self) -> str:
         return self.helper_manager.remove()
 
+    def helper_manager_has_path_traversal_patch(self) -> tuple[bool, str]:
+        """True si views.py remoto define _horus_safe_path (parche path-traversal)."""
+        status = self.helper_manager.get_status()
+        if not status.component_exists:
+            return False, "helper_manager no está instalado en custom_components/"
+        views = f"{status.component_dir}/views.py"
+        check = self.ssh.run(
+            f"test -f {shlex.quote(views)} && grep -q '_horus_safe_path' "
+            f"{shlex.quote(views)} && echo PATCHED || echo MISSING"
+        )
+        out = (check.stdout or "").strip()
+        if "PATCHED" in out:
+            return True, f"Parche path-traversal OK ({views})"
+        if "MISSING" in out:
+            return False, f"Sin _horus_safe_path en {views} (vulnerable a path traversal)"
+        return False, f"No se pudo verificar {views}: {check.stderr or check.stdout or 'error'}"
+
     def get_blueprint_manager_status(self) -> HaIntegrationStatus:
         return self.blueprint_manager.get_status()
 
@@ -466,6 +531,34 @@ class HasControllerAPI:
     def check_ha_config(self) -> str:
         """Ejecuta hass --script check_config en el contenedor."""
         return self.ha_config.check_ha_config()
+
+    def get_ha_recorder_status(self) -> HaRecorderStatus:
+        """Retención del historial (recorder) y tamaño de la base de datos de HA."""
+        return self.ha_config.get_recorder_status()
+
+    def set_ha_recorder_keep_days(self, days: int, restart: bool = False) -> str:
+        """Fija purge_keep_days del recorder en configuration.yaml."""
+        return self.ha_config.set_recorder_keep_days(days, restart=restart)
+
+    def get_camera_video_status(self) -> CameraVideoStatus:
+        """Retención de videos de cámaras y tamaño de /media."""
+        return self.ha_config.get_camera_video_status()
+
+    def list_camera_videos(self, limit: int = 50) -> list[dict]:
+        """Lista los archivos .mp4 en /media con detalles (nombre, tamaño, fecha)."""
+        return self.ha_config.list_camera_videos(limit=limit)
+
+    def set_camera_video_keep(self, minutes: int, restart: bool = False) -> str:
+        """Fija el -mmin de shell_command.limpiar_videos_antiguos en configuration.yaml."""
+        return self.ha_config.set_camera_video_keep(minutes, restart=restart)
+
+    def purge_camera_videos_now(self, minutes: int) -> str:
+        """Borra ya los .mp4 de /media más antiguos que `minutes`."""
+        return self.ha_config.purge_camera_videos_now(minutes)
+
+    def ensure_camera_purge_automation(self) -> str:
+        """Crea la automatización que ejecuta la purga de videos cada hora."""
+        return self.ha_config.ensure_camera_purge_automation()
 
     def ensure_ha_yaml_includes(self, restart: bool = False) -> str:
         """Repara automation/script/scene includes y crea YAML vacíos si faltan."""
@@ -553,8 +646,16 @@ class HasControllerAPI:
             )
         return f"{installed} {proxies}"
 
+    def update_cloudflare(self) -> str:
+        """Actualiza cloudflared en el controlador (apt) y reinicia el servicio."""
+        return self.cloudflare.update()
+
     def remove_cloudflare(self) -> str:
         return self.cloudflare.remove()
+
+    def ensure_cloudflare_zwave_ingress(self, restart: bool = True) -> str:
+        """Rechaza crear zwave-<host>.rhorus.com. El panel usa /zwave-ui-proxy/."""
+        return self.cloudflare.ensure_zwave_ui_ingress(restart=restart)
 
     def get_backup_status(self) -> BackupManagerStatus:
         return self.backups.get_status()

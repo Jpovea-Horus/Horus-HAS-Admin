@@ -164,6 +164,39 @@ def get_local_helper_manager_source() -> str:
     return find_integration_dir(INTEGRATION_HELPER)
 
 
+def get_local_helper_manager_patched_source() -> str:
+    """Preferir helper_manager-1.4.1 parchado (path-traversal) si existe en el PC."""
+    roots = [
+        _KNOWN_INTEGRATIONS_ROOT,
+        os.path.join(EXE_DIR, "integrations"),
+        os.path.join(BASE_PATH, "integrations"),
+        os.path.join(os.getcwd(), "integrations"),
+        _DEV_INTEGRATIONS_ROOT,
+    ]
+    env_root = (os.environ.get("HAS_INTEGRATIONS_DIR") or "").strip()
+    if env_root:
+        roots.insert(0, env_root)
+
+    for root in _unique_paths(roots):
+        for rel in (
+            os.path.join("helper_manager_versions", "helper_manager-1.4.1", "helper_manager"),
+            INTEGRATION_HELPER,
+        ):
+            path = os.path.join(root, rel)
+            views = os.path.join(path, "views.py")
+            if os.path.isfile(views) and _file_has_horus_safe_path(views):
+                return path
+    return get_local_helper_manager_source()
+
+
+def _file_has_horus_safe_path(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return "_horus_safe_path" in fh.read()
+    except OSError:
+        return False
+
+
 def get_local_blueprint_manager_source() -> str:
     return find_integration_dir(INTEGRATION_BLUEPRINT)
 

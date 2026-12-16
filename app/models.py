@@ -161,6 +161,10 @@ class CloudflareStatus:
     error: str = ""
     ha_proxy_ok: bool = False
     ha_proxy_detail: str = ""
+    ha_hostname: str = ""
+    zwave_hostname: str = ""
+    zwave_ingress_ok: bool = False
+    zwave_ingress_detail: str = ""
 
 
 @dataclass
@@ -594,6 +598,9 @@ class ZwavePanelStatus:
     yaml_exists: bool = False
     yaml_ok: bool = False
     has_iframe_zwave: bool = False
+    proxy_yaml_ok: bool = False
+    proxy_installed: bool = False
+    proxy_path: str = ""
     installed: bool = False
     error: str = ""
 
@@ -646,6 +653,45 @@ class HaThemeStatus:
     @property
     def installed(self) -> bool:
         return self.theme_up_to_date and self.frontend_themes_ok and self.default_theme_set
+
+
+@dataclass
+class HaRecorderStatus:
+    """Retención del historial (integración recorder) y tamaño de la base de datos."""
+
+    yaml_path: str = ""
+    db_path: str = ""
+    purge_keep_days: int = 10
+    keep_days_explicit: bool = False
+    auto_purge: bool = True
+    custom_db_url: bool = False
+    db_mb: int = -1
+    free_mb: int = -1
+    error: str = ""
+
+
+@dataclass
+class CameraVideoStatus:
+    """Retención de videos de cámaras (shell_command) y tamaño de /media."""
+
+    yaml_path: str = ""
+    media_dir: str = "/media"
+    media_host_dir: str = ""
+    media_exists: bool = True
+    command_present: bool = False
+    keep_minutes: int = 0
+    automation_present: bool = False
+    total_mb: int = -1
+    video_count: int = -1
+    expired_count: int = -1
+    expired_mb: int = -1
+    free_mb: int = -1
+    error: str = ""
+    stats_error: str = ""
+
+    @property
+    def keep_days(self) -> float:
+        return self.keep_minutes / 1440
 
 
 @dataclass
